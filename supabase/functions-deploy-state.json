@@ -1,0 +1,13 @@
+{
+  "projectId": "73363612",
+  "functions": {
+    "attendance": {
+      "hasChanged": false,
+      "hash": "cfd6c890e9ce71647093b8ca144746a7050b79a3a2a2195491b4afb25fab2794"
+    },
+    "send-push": {
+      "hasChanged": false,
+      "hash": "3b4ac5b8113ca3f4c78959c559517bf6de993db5796485e67f7a9be413d64ed6d5e3b74b46f6a68715f22588f76199b8d876214867bef9a699f090a905ecb4cf"
+    }
+  }
+}

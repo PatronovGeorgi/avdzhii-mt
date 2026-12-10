@@ -1,0 +1,25 @@
+{
+  "name": "Авджии МТ",
+  "short_name": "Авджии МТ",
+  "description": "Календар, мерии и посещаемост за ловната дружинка",
+  "lang": "bg",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#f4f2ec",
+  "theme_color": "#1e3a2a",
+  "icons": [
+    {
+      "src": "/icon-512.webp",
+      "sizes": "512x512",
+      "type": "image/webp",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-512.webp",
+      "sizes": "512x512",
+      "type": "image/webp",
+      "purpose": "maskable"
+    }
+  ]
+}

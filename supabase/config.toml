@@ -1,0 +1,7 @@
+project_id = "lfvzwjnccncslxibeurl"
+
+[functions.send-push]
+verify_jwt = false
+
+[functions.attendance]
+verify_jwt = false
