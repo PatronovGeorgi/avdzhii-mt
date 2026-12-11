@@ -26,6 +26,13 @@ self.addEventListener('push', (event) => {
   }
 
   const isWeekend = data.actions === 'days';
+  // Reminder for a single unanswered day shows "Идвам"; both days (or the
+  // announcement) show "Идвам и двата дни".
+  const dayCount = Array.isArray(data.weekendEventIds)
+    ? data.weekendEventIds.length
+    : data.eventId
+      ? 1
+      : 0;
   const options = {
     body: data.body,
     icon: '/icon-512.webp',
@@ -38,7 +45,7 @@ self.addEventListener('push', (event) => {
     data: { url: data.url, eventId: data.eventId, weekendEventIds: data.weekendEventIds },
     actions: isWeekend
       ? [
-          { action: 'coming', title: 'Идвам и двата дни' },
+          { action: 'coming', title: dayCount > 1 ? 'Идвам и двата дни' : 'Идвам' },
           { action: 'not_coming', title: 'Не идвам' },
         ]
       : data.actions
@@ -58,13 +65,17 @@ self.addEventListener('notificationclick', (event) => {
   event.notification.close();
 
   const handle = async () => {
-    if ((action === 'coming' || action === 'not_coming') && data.eventId) {
+    if ((action === 'coming' || action === 'not_coming')) {
+      // Weekend notifications carry weekendEventIds (answer BOTH days);
+      // single-day notifications carry eventId only.
+      const targets: string[] = Array.isArray(data.weekendEventIds) && data.weekendEventIds.length
+        ? data.weekendEventIds
+        : data.eventId
+          ? [data.eventId]
+          : [];
+      if (targets.length === 0) return;
       const session = await getCachedSession();
       if (session) {
-        // Weekend notification: the action button answers BOTH days.
-        const targets = Array.isArray(data.weekendEventIds)
-          ? data.weekendEventIds
-          : [data.eventId];
         await Promise.all(
           targets.map((id) =>
             fetch(`${SUPABASE_URL}/functions/v1/attendance`, {

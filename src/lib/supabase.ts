@@ -20,6 +20,7 @@ export interface Profile {
   group_id: string | null;
   is_association_admin: boolean;
   is_demo: boolean;
+  is_app_owner?: boolean;
   created_at: string;
 }
 

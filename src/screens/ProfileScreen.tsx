@@ -19,6 +19,7 @@ import {
 import { supabase } from '@/lib/supabase';
 import { useAuth } from '@/lib/auth';
 import useProfiles, { profileName } from '@/hooks/useProfiles';
+import { targetWeekend } from '@/lib/weekend';
 import {
   pushSupport,
   enableNotifications,
@@ -42,7 +43,12 @@ const TYPE_LABELS: Record<string, string> = {
   reminder: 'Напомняне',
   single: 'Събитие',
   extra: 'Допълнителен излет',
+  test: 'Пробно',
 };
+
+// Announcement/reminder times are whole hours only (scheduling compares
+// hours, never minutes).
+const HOURS = Array.from({ length: 24 }, (_, h) => `${String(h).padStart(2, '0')}:00`);
 
 export default function ProfileScreen() {
   const { profile, group, reloadProfile, viewedGroup } = useAuth();
@@ -80,8 +86,11 @@ export default function ProfileScreen() {
   const [schedResult, setSchedResult] = useState<string | null>(null);
   const [sendNowBusy, setSendNowBusy] = useState(false);
   const [sendNowResult, setSendNowResult] = useState<string | null>(null);
+  const [testBusy, setTestBusy] = useState(false);
+  const [testResult, setTestResult] = useState<string | null>(null);
 
-  // Notification log (association admins only)
+  // Notification log (app owner only)
+  const isAppOwner = !!profile?.is_app_owner;
   const [notifLog, setNotifLog] = useState<
     {
       id: string;
@@ -91,6 +100,7 @@ export default function ProfileScreen() {
       error: string | null;
       group_id: string | null;
       user_id: string | null;
+      endpoint: string | null;
     }[]
   >([]);
   const [notifLogLoading, setNotifLogLoading] = useState(false);
@@ -164,12 +174,12 @@ export default function ProfileScreen() {
   }, [isAssocAdmin]);
 
   useEffect(() => {
-    if (!isAssocAdmin) return;
+    if (!isAppOwner) return;
     setNotifLogLoading(true);
     setNotifLogError(null);
     supabase
       .from('notification_log')
-      .select('id, sent_at, type, status, error, group_id, user_id')
+      .select('id, sent_at, type, status, error, group_id, user_id, endpoint')
       .order('sent_at', { ascending: false })
       .limit(50)
       .then(({ data, error }) => {
@@ -183,7 +193,7 @@ export default function ProfileScreen() {
         }
         setNotifLogLoading(false);
       });
-  }, [isAssocAdmin]);
+  }, [isAppOwner]);
 
   useEffect(() => {
     (async () => {
@@ -268,7 +278,8 @@ export default function ProfileScreen() {
   };
 
   // "Next announcement / reminder" preview: the next date the chosen
-  // weekday+time actually comes up (Europe/Sofia). Format 12–13.12.
+  // weekday+time actually comes up (Europe/Sofia); the weekend it targets
+  // comes from the shared targetWeekend logic.
   const nextOccurrence = (weekday: number) => {
     const d = new Date();
     let add = (weekday - d.getDay() + 7) % 7;
@@ -278,20 +289,58 @@ export default function ProfileScreen() {
   };
   const fmtDM = (d: Date) =>
     `${d.getDate()}.${d.getMonth() + 1}`;
+  const toISO = (d: Date) =>
+    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   const nextAnnouncement =
     activeGroup && annWeekday !== null
       ? `${WEEKDAYS.find((w) => w.value === annWeekday)?.label} ${fmtDM(nextOccurrence(annWeekday))} в ${annTime}`
       : null;
+  const nextAnnouncementTarget = (() => {
+    if (!nextAnnouncement) return null;
+    return targetWeekend(toISO(nextOccurrence(annWeekday)))
+      .map((d) => `${Number(d.slice(8, 10))}.${Number(d.slice(5, 7))}`)
+      .join('–');
+  })();
   const nextReminder =
     activeGroup && remWeekday !== null
       ? `${WEEKDAYS.find((w) => w.value === remWeekday)?.label} ${fmtDM(nextOccurrence(remWeekday))} в ${remTime}`
       : null;
-  const nextWeekendRange = (() => {
-    const sat = nextOccurrence(6);
-    const sun = new Date(sat);
-    sun.setDate(sun.getDate() + 1);
-    return `${fmtDM(sat)}–${fmtDM(sun)}`;
-  })();
+
+  const sendTestPush = async () => {
+    setTestBusy(true);
+    setTestResult(null);
+    try {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const token = sessionData.session?.access_token;
+      if (!token) {
+        setTestResult('Няма активна сесия.');
+        return;
+      }
+      const res = await fetch(
+        `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/send-push`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ mode: 'test', groupId: activeGroup?.id }),
+        }
+      );
+      const body = await res.json();
+      if (!res.ok) {
+        setTestResult(body?.error ?? 'Грешка при изпращане.');
+      } else if (body.sent > 0) {
+        setTestResult(`Изпратено пробно известие до вас (${body.sent}).`);
+      } else {
+        setTestResult('Няма устройство с включени известия или няма събития за уикенда.');
+      }
+    } catch {
+      setTestResult('Грешка при изпращане.');
+    } finally {
+      setTestBusy(false);
+    }
+  };
 
   const sendWeekendNow = async () => {
     if (!activeGroup?.id) return;
@@ -723,7 +772,7 @@ export default function ProfileScreen() {
             {nextAnnouncement && nextReminder && (
               <div className="rounded-2xl bg-forest-50 border border-forest-100 px-4 py-3">
                 <p className="text-sm font-medium text-forest-900">
-                  Следваща обява: {nextAnnouncement} – за уикенда {nextWeekendRange}
+                  Следваща обява: {nextAnnouncement} – за уикенда {nextAnnouncementTarget}
                 </p>
                 <p className="mt-1 text-sm font-medium text-forest-900">
                   Следващо напомняне: {nextReminder}
@@ -749,12 +798,17 @@ export default function ProfileScreen() {
               </label>
               <label className="flex flex-col gap-1.5">
                 <span className="text-sm font-medium text-stone-700">Час</span>
-                <input
-                  type="time"
+                <select
                   value={annTime}
                   onChange={(e) => setAnnTime(e.target.value)}
                   className="rounded-2xl border border-stone-200 bg-white px-4 py-3 text-base outline-none focus:border-forest-500"
-                />
+                >
+                  {HOURS.map((h) => (
+                    <option key={h} value={h}>
+                      {h}
+                    </option>
+                  ))}
+                </select>
               </label>
             </div>
             <div className="grid grid-cols-2 gap-3">
@@ -776,12 +830,17 @@ export default function ProfileScreen() {
               </label>
               <label className="flex flex-col gap-1.5">
                 <span className="text-sm font-medium text-stone-700">Час</span>
-                <input
-                  type="time"
+                <select
                   value={remTime}
                   onChange={(e) => setRemTime(e.target.value)}
                   className="rounded-2xl border border-stone-200 bg-white px-4 py-3 text-base outline-none focus:border-forest-500"
-                />
+                >
+                  {HOURS.map((h) => (
+                    <option key={h} value={h}>
+                      {h}
+                    </option>
+                  ))}
+                </select>
               </label>
             </div>
             <button
@@ -806,13 +865,30 @@ export default function ProfileScreen() {
                 {sendNowBusy ? 'Изпращане...' : 'Изпрати обявата за уикенда сега'}
               </button>
               <p className="mt-2 text-xs text-stone-500">
-                Изпраща истинската обява за предстоящия уикенд ({nextWeekendRange})
+                Изпраща истинската обява за предстоящия уикенд ({nextAnnouncementTarget})
                 към членовете на „{activeGroup.name}“ — за проба без чакане.
               </p>
               {sendNowResult && (
                 <p className="mt-2 rounded-2xl bg-forest-50 border border-forest-100 px-4 py-2.5 text-sm text-forest-800">
                   {sendNowResult}
                 </p>
+              )}
+              {isAppOwner && (
+                <div className="mt-3 border-t border-stone-100 pt-3">
+                  <button
+                    onClick={sendTestPush}
+                    disabled={testBusy}
+                    className="flex w-full items-center justify-center gap-2 rounded-2xl bg-stone-100 border border-stone-200 py-3 text-sm font-semibold text-stone-700 transition active:scale-[0.98] disabled:opacity-60"
+                  >
+                    <Bell className={`h-4 w-4 ${testBusy ? 'animate-pulse' : ''}`} />
+                    {testBusy ? 'Изпращане...' : 'Пробно до мен'}
+                  </button>
+                  {testResult && (
+                    <p className="mt-2 rounded-2xl bg-forest-50 border border-forest-100 px-4 py-2.5 text-sm text-forest-800">
+                      {testResult}
+                    </p>
+                  )}
+                </div>
               )}
             </div>
           </div>
@@ -966,8 +1042,8 @@ export default function ProfileScreen() {
         </div>
       )}
 
-      {/* Notification log (association admins only) */}
-      {isAssocAdmin && (
+      {/* Notification log (app owner only) */}
+      {isAppOwner && (
         <div className="rounded-3xl bg-white p-5 shadow-sm border border-stone-100">
           <div className="flex items-start gap-3">
             <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-forest-100">
@@ -999,6 +1075,11 @@ export default function ProfileScreen() {
             <ul className="mt-4 flex flex-col gap-1.5">
               {notifLog.map((row) => {
                 const gName = groupsList.find((g) => g.id === row.group_id)?.name;
+                const device = row.endpoint?.includes('fcm.googleapis.com')
+                  ? 'Android'
+                  : row.endpoint?.includes('web.push.apple.com')
+                    ? 'iPhone'
+                    : 'Друго';
                 return (
                   <li
                     key={row.id}
@@ -1018,6 +1099,8 @@ export default function ProfileScreen() {
                         minute: '2-digit',
                       })}{' '}
                       · {TYPE_LABELS[row.type] ?? row.type}
+                      {row.user_id ? ` · ${profileName(profiles, row.user_id)}` : ''}
+                      {` · ${device}`}
                       {gName ? ` · ${gName}` : ''}
                       {row.error ? ` · грешка: ${row.error}` : ''}
                     </span>
