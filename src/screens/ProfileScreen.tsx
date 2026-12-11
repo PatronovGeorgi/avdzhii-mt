@@ -20,6 +20,7 @@ import { supabase } from '@/lib/supabase';
 import { useAuth } from '@/lib/auth';
 import useProfiles, { profileName } from '@/hooks/useProfiles';
 import { targetWeekend } from '@/lib/weekend';
+import ConfirmDialog from '@/components/ConfirmDialog';
 import {
   pushSupport,
   enableNotifications,
@@ -88,6 +89,16 @@ export default function ProfileScreen() {
   const [sendNowResult, setSendNowResult] = useState<string | null>(null);
   const [testBusy, setTestBusy] = useState(false);
   const [testResult, setTestResult] = useState<string | null>(null);
+  // Test panel (app owner only)
+  const [testKind, setTestKind] = useState<'weekend' | 'reminder'>('weekend');
+  const [testRecipients, setTestRecipients] = useState<'self' | 'group'>('self');
+  const [testSaturday, setTestSaturday] = useState('');
+  const [testWhen, setTestWhen] = useState<'now' | string>('now');
+  const [testConfirm, setTestConfirm] = useState<null | { count: number }>(null);
+  const [testPanelError, setTestPanelError] = useState<string | null>(null);
+  const [pendingTests, setPendingTests] = useState<
+    { id: string; kind: string; recipients: string; group_id: string; saturday: string; send_at: string }[]
+  >([]);
 
   // Notification log (app owner only)
   const isAppOwner = !!profile?.is_app_owner;
@@ -305,15 +316,28 @@ export default function ProfileScreen() {
     activeGroup && remWeekday !== null
       ? `${WEEKDAYS.find((w) => w.value === remWeekday)?.label} ${fmtDM(nextOccurrence(remWeekday))} в ${remTime}`
       : null;
+  // Same weekend the server would announce right now.
+  const weekendTargetOfToday = targetWeekend(toISO(new Date()))
+    .map((d) => `${Number(d.slice(8, 10))}.${Number(d.slice(5, 7))}`)
+    .join('–');
 
-  const sendTestPush = async () => {
+  const sendTestPush = async (override?: { recipients: 'self' | 'group' }) => {
+    if (!activeGroup?.id) {
+      setTestPanelError('Няма избрана група.');
+      return;
+    }
+    if (!testSaturday) {
+      setTestPanelError('Изберете събота за уикенда.');
+      return;
+    }
     setTestBusy(true);
+    setTestPanelError(null);
     setTestResult(null);
     try {
       const { data: sessionData } = await supabase.auth.getSession();
       const token = sessionData.session?.access_token;
       if (!token) {
-        setTestResult('Няма активна сесия.');
+        setTestPanelError('Няма активна сесия.');
         return;
       }
       const res = await fetch(
@@ -324,23 +348,57 @@ export default function ProfileScreen() {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${token}`,
           },
-          body: JSON.stringify({ mode: 'test', groupId: activeGroup?.id }),
+          body: JSON.stringify({
+            mode: 'test',
+            groupId: activeGroup.id,
+            kind: testKind,
+            recipients: override?.recipients ?? testRecipients,
+            saturday: testSaturday,
+            sendAt: testWhen === 'now' ? undefined : testWhen,
+          }),
         }
       );
       const body = await res.json();
       if (!res.ok) {
-        setTestResult(body?.error ?? 'Грешка при изпращане.');
-      } else if (body.sent > 0) {
-        setTestResult(`Изпратено пробно известие до вас (${body.sent}).`);
+        setTestPanelError(body?.error ?? 'Грешка при изпращане.');
+      } else if (body.scheduled) {
+        setTestResult(`Насрочено за днес в ${testWhen} (местно време).`);
+        await loadPendingTests();
       } else {
-        setTestResult('Няма устройство с включени известия или няма събития за уикенда.');
+        const skipped = body.skipped ?? 0;
+        setTestResult(
+          `Изпратено до ${body.sent}, пропуснати ${skipped} (отговорили).`
+        );
       }
     } catch {
-      setTestResult('Грешка при изпращане.');
+      setTestPanelError('Грешка при изпращане.');
     } finally {
       setTestBusy(false);
+      setTestConfirm(null);
     }
   };
+
+  const loadPendingTests = async () => {
+    const { data, error } = await supabase
+      .from('test_pushes')
+      .select('id, kind, recipients, group_id, saturday, send_at')
+      .is('sent_at', null)
+      .order('send_at');
+    if (!error) setPendingTests((data ?? []) as typeof pendingTests);
+  };
+
+  const cancelPendingTest = async (id: string) => {
+    await supabase.from('test_pushes').delete().eq('id', id);
+    await loadPendingTests();
+  };
+
+  useEffect(() => {
+    if (!isAppOwner) return;
+    // Default weekend: the upcoming one (same logic as the server).
+    const today = toISO(new Date());
+    setTestSaturday(targetWeekend(today)[0]);
+    loadPendingTests();
+  }, [isAppOwner]);
 
   const sendWeekendNow = async () => {
     if (!activeGroup?.id) return;
@@ -865,8 +923,9 @@ export default function ProfileScreen() {
                 {sendNowBusy ? 'Изпращане...' : 'Изпрати обявата за уикенда сега'}
               </button>
               <p className="mt-2 text-xs text-stone-500">
-                Изпраща истинската обява за предстоящия уикенд ({nextAnnouncementTarget})
-                към членовете на „{activeGroup.name}“ — за проба без чакане.
+                Изпраща истинската обява за уикенда {weekendTargetOfToday}
+                към членовете на „{activeGroup.name}“ — същата, която бихте
+                получили по графиката.
               </p>
               {sendNowResult && (
                 <p className="mt-2 rounded-2xl bg-forest-50 border border-forest-100 px-4 py-2.5 text-sm text-forest-800">
@@ -875,18 +934,115 @@ export default function ProfileScreen() {
               )}
               {isAppOwner && (
                 <div className="mt-3 border-t border-stone-100 pt-3">
+                  <p className="font-semibold text-stone-900">Пробни известия</p>
+                  <div className="mt-3 grid grid-cols-2 gap-3">
+                    <label className="flex flex-col gap-1.5">
+                      <span className="text-sm font-medium text-stone-700">Тип</span>
+                      <select
+                        value={testKind}
+                        onChange={(e) => setTestKind(e.target.value as 'weekend' | 'reminder')}
+                        className="rounded-2xl border border-stone-200 bg-white px-4 py-3 text-base outline-none focus:border-forest-500"
+                      >
+                        <option value="weekend">Обява (четвъртък)</option>
+                        <option value="reminder">Напомняне (петък)</option>
+                      </select>
+                    </label>
+                    <label className="flex flex-col gap-1.5">
+                      <span className="text-sm font-medium text-stone-700">Получатели</span>
+                      <select
+                        value={testRecipients}
+                        onChange={(e) => setTestRecipients(e.target.value as 'self' | 'group')}
+                        className="rounded-2xl border border-stone-200 bg-white px-4 py-3 text-base outline-none focus:border-forest-500"
+                      >
+                        <option value="self">Само до мен</option>
+                        <option value="group">До цялата група</option>
+                      </select>
+                    </label>
+                    <label className="flex flex-col gap-1.5">
+                      <span className="text-sm font-medium text-stone-700">Уикенд (събота)</span>
+                      <input
+                        type="date"
+                        value={testSaturday}
+                        onChange={(e) => setTestSaturday(e.target.value)}
+                        className="rounded-2xl border border-stone-200 bg-white px-4 py-3 text-base outline-none focus:border-forest-500"
+                      />
+                    </label>
+                    <label className="flex flex-col gap-1.5">
+                      <span className="text-sm font-medium text-stone-700">Кога</span>
+                      <select
+                        value={testWhen}
+                        onChange={(e) => setTestWhen(e.target.value)}
+                        className="rounded-2xl border border-stone-200 bg-white px-4 py-3 text-base outline-none focus:border-forest-500"
+                      >
+                        <option value="now">Сега</option>
+                        {HOURS.map((h) => (
+                          <option key={h} value={h}>
+                              днес в {h}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
                   <button
-                    onClick={sendTestPush}
+                    onClick={() => {
+                      if (testRecipients === 'group') {
+                        const cnt = profiles.filter(
+                          (p) => p.group_id === activeGroup.id && !p.is_demo
+                        ).length;
+                        setTestConfirm({ count: cnt });
+                      } else {
+                        sendTestPush();
+                      }
+                    }}
                     disabled={testBusy}
-                    className="flex w-full items-center justify-center gap-2 rounded-2xl bg-stone-100 border border-stone-200 py-3 text-sm font-semibold text-stone-700 transition active:scale-[0.98] disabled:opacity-60"
+                    className="mt-3 flex w-full items-center justify-center gap-2 rounded-2xl bg-forest-700 py-3.5 text-sm font-semibold text-white transition active:scale-[0.98] disabled:opacity-60"
                   >
                     <Bell className={`h-4 w-4 ${testBusy ? 'animate-pulse' : ''}`} />
-                    {testBusy ? 'Изпращане...' : 'Пробно до мен'}
+                    {testBusy ? 'Изпращане...' : 'Изпрати пробно'}
                   </button>
+                  {testPanelError && (
+                    <p className="mt-2 rounded-2xl bg-red-50 border border-red-100 px-4 py-2.5 text-sm text-red-700">
+                      {testPanelError}
+                    </p>
+                  )}
                   {testResult && (
                     <p className="mt-2 rounded-2xl bg-forest-50 border border-forest-100 px-4 py-2.5 text-sm text-forest-800">
                       {testResult}
                     </p>
+                  )}
+                  {pendingTests.length > 0 && (
+                    <div className="mt-3 border-t border-stone-100 pt-3">
+                      <p className="text-sm font-medium text-stone-700">Насрочени проби</p>
+                      <ul className="mt-2 flex flex-col gap-1.5">
+                        {pendingTests.map((t) => (
+                          <li
+                            key={t.id}
+                            className="flex items-center gap-2 rounded-2xl bg-stone-50 px-4 py-2.5 text-sm"
+                          >
+                            <span className="min-w-0 flex-1 truncate text-stone-700">
+                              {t.kind === 'weekend' ? 'Обява' : 'Напомняне'}
+                              {' · '}
+                              {t.recipients === 'self' ? 'до мен' : 'до цялата група'}
+                              {' · '}
+                              съб. {t.saturday} ·{' '}
+                              {new Date(t.send_at).toLocaleString('bg-BG', {
+                                timeZone: 'Europe/Sofia',
+                                day: '2-digit',
+                                month: '2-digit',
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })}
+                            </span>
+                            <button
+                              onClick={() => cancelPendingTest(t.id)}
+                              className="rounded-xl bg-white border border-stone-200 px-2.5 py-1.5 text-xs font-semibold text-red-700 transition active:scale-95"
+                            >
+                              Отказ
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
                   )}
                 </div>
               )}
@@ -1233,6 +1389,16 @@ export default function ProfileScreen() {
         <LogOut className="h-5 w-5" />
         Изход
       </button>
+
+      {testConfirm && (
+        <ConfirmDialog
+          title="Пробно известие"
+          message={`Ще изпратиш истинско известие до ${testConfirm.count} човека. Продължи?`}
+          confirmLabel="Изпрати"
+          onConfirm={() => sendTestPush()}
+          onCancel={() => setTestConfirm(null)}
+        />
+      )}
     </div>
   );
 }

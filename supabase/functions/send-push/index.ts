@@ -85,15 +85,14 @@ function sofiaDate(): string {
   );
 }
 
-/** Sofia local hour (0-23) right now. */
-function sofiaHour(): number {
-  return Number(
-    new Intl.DateTimeFormat('en-GB', {
-      timeZone: 'Europe/Sofia',
-      hour: '2-digit',
-      hour12: false,
-    }).format(new Date())
-  );
+/** Sofia local "HH:MM" right now (schedules compare minutes too). */
+function sofiaHM(): string {
+  return new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Europe/Sofia',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).format(new Date());
 }
 
 /** Sofia weekday number (0=Sun..6=Sat) right now. */
@@ -113,12 +112,33 @@ function weekendRange(dates: string[]): string {
   return `${dm(dates[0])}–${dm(dates[1])}`;
 }
 
+/** ISO date shifted by n days. */
+function isoShift(isoDate: string, n: number): string {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d + n)).toISOString().slice(0, 10);
+}
+
+/** Sofia "HH:MM" today -> UTC ISO timestamp. */
+function sofiaLocalToUtc(sofiaToday: string, hm: string): string {
+  const utc = new Date(`${sofiaToday}T${hm}:00+03:00`);
+  return utc.toISOString();
+}
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') {
     return new Response(null, { status: 200, headers: corsHeaders });
   }
   try {
-    const { mode = 'single', eventId, groupId }: { mode?: Mode; eventId?: string; groupId?: string } =
+    const { mode = 'single', eventId, groupId, kind = 'weekend', recipients = 'self', saturday, sendAt }:
+      {
+        mode?: Mode;
+        eventId?: string;
+        groupId?: string;
+        kind?: 'weekend' | 'reminder';
+        recipients?: 'self' | 'group';
+        saturday?: string;
+        sendAt?: string;
+      } =
       await req.json();
 
     // Identify the caller: cron (shared vault secret), a signed-in user,
@@ -217,8 +237,12 @@ Deno.serve(async (req) => {
       });
     }
 
-    // ---- mode 'test': app owner sends the announcement payload to
-    // their OWN subscriptions only; logged as 'test'; no tracking update.
+    // ---- mode 'test': app owner runs the REAL send code path as a
+    // rehearsal — same payload, same recipients logic, logged as 'test',
+    // never touches last_announcement_for / last_reminder_for.
+    // recipients 'self' -> only the owner's subscriptions; 'group' ->
+    // every member of the group (real pushes, confirmed in the UI).
+    // sendAt 'HH:MM' schedules it for today (Sofia) via test_pushes.
     if (mode === 'test') {
       if (!prof || !prof.is_app_owner) {
         return new Response(JSON.stringify({ error: 'Само собственикът на приложението.' }), {
@@ -233,25 +257,33 @@ Deno.serve(async (req) => {
           headers: { ...corsHeaders, 'Content-Type': 'application/json' },
         });
       }
-      const dates = targetWeekend(sofiaDate());
-      const { data: evs } = await admin
-        .from('events')
-        .select('*, hunting_grounds(name)')
-        .in('event_date', dates)
-        .eq('group_id', gid)
-        .order('event_date')
-        .order('start_time');
-      const real = ((evs ?? []) as DbEvent[]).filter((ev) => ev.source !== 'demo');
-      if (real.length === 0) {
-        return new Response(JSON.stringify({ sent: 0, removed: 0 }), {
+      if (!saturday) {
+        return new Response(JSON.stringify({ error: 'Липсва дата на събота.' }), {
+          status: 400,
           headers: { ...corsHeaders, 'Content-Type': 'application/json' },
         });
       }
-      const payload = weekendPayload(real, dates);
-      const summary = await deliver(
-        [{ userId: callerUid!, groupId: gid, payload }],
-        'test'
-      );
+      if (sendAt) {
+        const sendAtIso = sofiaLocalToUtc(sofiaDate(), sendAt);
+        const { error: insErr } = await admin.from('test_pushes').insert({
+          owner_id: callerUid!,
+          kind,
+          recipients,
+          group_id: gid,
+          saturday,
+          send_at: sendAtIso,
+        });
+        if (insErr) {
+          return new Response(JSON.stringify({ error: insErr.message }), {
+            status: 500,
+            headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ scheduled: true }), {
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+      const summary = await sendTestRun(gid, kind, recipients, [saturday, isoShift(saturday, 1)], callerUid!);
       return new Response(JSON.stringify(summary), {
         headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       });
@@ -263,7 +295,7 @@ Deno.serve(async (req) => {
     if (mode === 'tick') {
       const today = sofiaDate();
       const dow = sofiaWeekday();
-      const hour = sofiaHour();
+      const hm = sofiaHM(); // "HH:MM" — minutes matter now
       const dates = targetWeekend(today);
       const saturday = dates[0];
 
@@ -289,11 +321,11 @@ Deno.serve(async (req) => {
       for (const g of groupRows) {
         const groupEvents = events.filter((e) => e.group_id === g.id);
 
-        // Announcement: weekday matches, hour reached, not sent this weekend.
+        // Announcement: weekday matches, HH:MM reached, not sent this weekend.
         if (
           g.announcement_weekday !== null &&
           g.announcement_weekday === dow &&
-          hour >= Number(String(g.announcement_time).slice(0, 2)) &&
+          hm >= String(g.announcement_time).slice(0, 5) &&
           g.last_announcement_for !== saturday &&
           groupEvents.length > 0
         ) {
@@ -312,7 +344,7 @@ Deno.serve(async (req) => {
         if (
           g.reminder_weekday !== null &&
           g.reminder_weekday === dow &&
-          hour >= Number(String(g.reminder_time).slice(0, 2)) &&
+          hm >= String(g.reminder_time).slice(0, 5) &&
           g.last_reminder_for !== saturday &&
           groupEvents.length > 0
         ) {
@@ -327,6 +359,35 @@ Deno.serve(async (req) => {
           }
         }
       }
+      // Scheduled test pushes due now (created from the owner panel).
+      const { data: dueTests } = await admin
+        .from('test_pushes')
+        .select('id, owner_id, kind, recipients, group_id, saturday')
+        .is('sent_at', null)
+        .lte('send_at', new Date().toISOString());
+      for (const t of (dueTests ?? []) as {
+        id: string;
+        owner_id: string;
+        kind: 'weekend' | 'reminder';
+        recipients: 'self' | 'group';
+        group_id: string;
+        saturday: string;
+      }[]) {
+        const res = await sendTestRun(
+          t.group_id,
+          t.kind,
+          t.recipients,
+          [t.saturday, isoShift(t.saturday, 1)],
+          t.owner_id
+        );
+        totalSent += res.sent;
+        totalRemoved += res.removed;
+        await admin
+          .from('test_pushes')
+          .update({ sent_at: new Date().toISOString() })
+          .eq('id', t.id);
+      }
+
       return new Response(JSON.stringify({ sent: totalSent, removed: totalRemoved }), {
         headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       });
@@ -423,6 +484,100 @@ async function sendWeekendAnnouncements(
     }
   }
   return deliver(jobs, 'weekend');
+}
+
+/**
+ * Test run from the owner panel or the scheduled test_pushes table.
+ * EXACTLY the same code path and payload as the real scheduled send —
+ * same title, text, buttons, weather, deep link. Logged as 'test' and
+ * never touches last_announcement_for / last_reminder_for.
+ * Returns sent/skipped counts for the panel summary.
+ */
+async function sendTestRun(
+  groupId: string,
+  kind: 'weekend' | 'reminder',
+  recipients: 'self' | 'group',
+  dates: string[],
+  callerUid: string
+): Promise<{ sent: number; removed: number; skipped: number }> {
+  const { data: evs } = await admin
+    .from('events')
+    .select('*, hunting_grounds(name)')
+    .in('event_date', dates)
+    .eq('group_id', groupId)
+    .order('event_date')
+    .order('start_time');
+  const events = ((evs ?? []) as DbEvent[]).filter((ev) => ev.source !== 'demo');
+  if (events.length === 0) return { sent: 0, removed: 0, skipped: 0 };
+
+  if (kind === 'weekend') {
+    const payload = weekendPayload(events, dates);
+    let jobs: { userId: string; groupId: string; payload: PushBody }[];
+    if (recipients === 'self') {
+      jobs = [{ userId: callerUid, groupId, payload }];
+    } else {
+      const { data: profiles } = await admin
+        .from('profiles')
+        .select('id, group_id')
+        .eq('group_id', groupId);
+      jobs = (profiles ?? []).map((p) => ({
+        userId: p.id,
+        groupId,
+        payload,
+      }));
+    }
+    const res = await deliver(jobs, 'test');
+    return { ...res, skipped: 0 };
+  }
+
+  // Reminder test: per recipient, only THEIR unanswered days — the same
+  // logic as the real Friday send.
+  const { data: profiles } = await admin
+    .from('profiles')
+    .select('id, group_id')
+    .eq('group_id', groupId);
+  const eventIds = events.map((e) => e.id);
+  const { data: responses } = await admin
+    .from('event_responses')
+    .select('event_id, user_id')
+    .in('event_id', eventIds);
+  const answered = new Set(
+    (responses ?? []).map((r) => `${r.event_id}:${r.user_id}`)
+  );
+
+  type Job = { userId: string; groupId: string; payload: PushBody };
+  const jobs: Job[] = [];
+  let skipped = 0;
+  for (const p of profiles ?? []) {
+    if (recipients === 'self' && p.id !== callerUid) continue;
+    const mine = events.filter(
+      (ev) => ev.group_id === p.group_id && !answered.has(`${ev.id}:${p.id}`)
+    );
+    if (mine.length === 0) {
+      skipped++; // answered both days — nothing to remind
+      continue;
+    }
+    const listing = mine
+      .map(
+        (ev) =>
+          `${bgDowShort(new Date(`${ev.event_date}T00:00:00Z`).getUTCDay())} ${Number(ev.event_date.slice(8, 10))}.${Number(ev.event_date.slice(5, 7))} – ${ev.hunting_grounds?.name ?? 'без мерия'}`
+      )
+      .join(', ');
+    jobs.push({
+      userId: p.id,
+      groupId,
+      payload: {
+        title: 'Напомняне',
+        body: `${listing}. Още не си отговорил.`,
+        url: `/?weekend=${mine.map((e) => e.id).join(',')}`,
+        actions: 'days',
+        eventId: mine[0].id,
+        weekendEventIds: mine.map((e) => e.id),
+      },
+    });
+  }
+  const res = await deliver(jobs, 'test');
+  return { ...res, skipped };
 }
 
 /**
