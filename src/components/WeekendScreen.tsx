@@ -76,16 +76,21 @@ export default function WeekendScreen({ eventIds, onClose }: Props) {
   };
 
   const bothIds = events.map((e) => e.id);
-  const anyComing = events.some((ev) =>
-    responses.find(
-      (r) => r.event_id === ev.id && r.user_id === profile?.id && r.response === 'coming'
-    )
-  );
-  const anyNotComing = events.some((ev) =>
-    responses.find(
-      (r) => r.event_id === ev.id && r.user_id === profile?.id && r.response === 'not_coming'
-    )
-  );
+  // Top buttons light up only when EVERY day has that answer.
+  const allComing =
+    events.length > 0 &&
+    events.every((ev) =>
+      responses.find(
+        (r) => r.event_id === ev.id && r.user_id === profile?.id && r.response === 'coming'
+      )
+    );
+  const allNotComing =
+    events.length > 0 &&
+    events.every((ev) =>
+      responses.find(
+        (r) => r.event_id === ev.id && r.user_id === profile?.id && r.response === 'not_coming'
+      )
+    );
 
   return (
     <div className="fixed inset-0 z-50 flex flex-col bg-cream-100">
@@ -124,7 +129,7 @@ export default function WeekendScreen({ eventIds, onClose }: Props) {
                     onClick={() => answer(bothIds, 'coming')}
                     disabled={!!busyId}
                     className={`flex items-center justify-center gap-2 rounded-2xl border py-3.5 text-sm font-semibold transition active:scale-[0.98] disabled:opacity-60 ${
-                      anyComing && !anyNotComing
+                      allComing
                         ? 'border-forest-600 bg-forest-600 text-white shadow'
                         : 'border-forest-300 bg-white text-forest-800'
                     }`}
@@ -136,7 +141,7 @@ export default function WeekendScreen({ eventIds, onClose }: Props) {
                     onClick={() => answer(bothIds, 'not_coming')}
                     disabled={!!busyId}
                     className={`flex items-center justify-center gap-2 rounded-2xl border py-3.5 text-sm font-semibold transition active:scale-[0.98] disabled:opacity-60 ${
-                      anyNotComing && !anyComing
+                      allNotComing
                         ? 'border-red-600 bg-red-600 text-white shadow'
                         : 'border-red-200 bg-white text-red-800'
                     }`}
